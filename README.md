@@ -24,7 +24,7 @@ RELEASE_MANIFEST.json    SHA-256 checksums of the distributed files
 Use a source checkout and an editable installation so the MATLAB bridge, configuration and reference data remain together:
 
 ```bash
-git clone https://github.com/Gabrielle0504/LEAP-GBC.git
+git clone https://github.com/MOL-SZU/LEAP-GBC.git
 cd LEAP-GBC
 python -m pip install -e .
 ```
