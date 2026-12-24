@@ -41,7 +41,7 @@ def generate_simplex_candidates(
 
 
 class PreferenceNeighborhood:
-    """A read-only tree and point spacings for one fixed preference archive."""
+    """A read-only tree and point spacings for one set of archive directions."""
 
     def __init__(self, preferences, workers=1, support_leafsize=None):
         self.values = np.asarray(preferences, dtype=float)
@@ -89,53 +89,53 @@ def _support_scores(
     goal_neighbors=None,
     nearest_ids_out=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Measure local gap size and whether archive points surround each query."""
+    """Measure support around p and optionally estimate the fixed target f_hat(p)."""
     if neighborhood is not None:
         count = min(max(2, int(neighbors)), len(observed))
         nearest = np.empty(len(candidates), dtype=float)
         balance = np.empty(len(candidates), dtype=float)
         spacing = np.empty(len(candidates), dtype=float)
-        goals = np.empty_like(candidates) if goal_radii is not None else None
-        goal_count = min(max(1, int(goal_neighbors)), len(observed)) if goals is not None else 0
-        if goals is not None and goal_count > count:
+        f_hat = np.empty_like(candidates) if goal_radii is not None else None
+        goal_count = min(max(1, int(goal_neighbors)), len(observed)) if f_hat is not None else 0
+        if f_hat is not None and goal_count > count:
             raise ValueError("Goal neighbors cannot exceed support neighbors")
         chunk_size = len(candidates) if block_size is None else int(block_size)
         for start in range(0, len(candidates), max(1, chunk_size)):
             stop = min(start + chunk_size, len(candidates))
-            points = candidates[start:stop]
-            distances, indices = neighborhood.query_support(points, count)
-            distances = np.asarray(distances).reshape(len(points), count)
-            indices = np.asarray(indices).reshape(len(points), count)
+            candidate_p = candidates[start:stop]
+            distances, indices = neighborhood.query_support(candidate_p, count)
+            distances = np.asarray(distances).reshape(len(candidate_p), count)
+            indices = np.asarray(indices).reshape(len(candidate_p), count)
             nearest[start:stop] = distances[:, 0]
             if nearest_ids_out is not None:
                 nearest_ids_out[start:stop] = indices[:, 0]
-            vectors = observed[indices] - points[:, None, :]
+            vectors = observed[indices] - candidate_p[:, None, :]
             lengths = np.linalg.norm(vectors, axis=2, keepdims=True)
-            directions = np.divide(vectors, lengths, out=np.zeros_like(vectors), where=lengths > EPS)
+            unit_offsets = np.divide(vectors, lengths, out=np.zeros_like(vectors), where=lengths > EPS)
             balance[start:stop] = 1.0 - np.clip(
-                np.linalg.norm(directions.mean(axis=1), axis=1), 0.0, 1.0,
+                np.linalg.norm(unit_offsets.mean(axis=1), axis=1), 0.0, 1.0,
             )
             spacing[start:stop] = np.median(neighborhood.spacing[indices], axis=1)
-            if goals is not None:
+            if f_hat is not None:
                 # The old goal estimator queries k=goal_count independently.
                 # Equal distances can change query order when k changes, so
                 # those rows use the original exact query.
-                goal_d = distances[:, :goal_count].copy()
-                goal_i = indices[:, :goal_count].copy()
+                neighbor_distances = distances[:, :goal_count].copy()
+                neighbor_indices = indices[:, :goal_count].copy()
                 if goal_count < count:
                     tied = np.any(np.diff(distances[:, :goal_count + 1], axis=1) == 0.0, axis=1)
                 else:
                     tied = np.any(np.diff(distances[:, :goal_count], axis=1) == 0.0, axis=1)
                 if np.any(tied):
-                    goal_d[tied], goal_i[tied] = neighborhood.tree.query(
-                        points[tied], k=goal_count, workers=neighborhood.workers,
+                    neighbor_distances[tied], neighbor_indices[tied] = neighborhood.tree.query(
+                        candidate_p[tied], k=goal_count, workers=neighborhood.workers,
                     )
-                weights = 1.0 / np.maximum(goal_d, EPS)
+                weights = 1.0 / np.maximum(neighbor_distances, EPS)
                 weights /= weights.sum(axis=1, keepdims=True)
-                prediction = np.sum(weights * goal_radii[goal_i], axis=1)
-                goals[start:stop] = points * prediction[:, None]
-        if goals is not None:
-            return nearest, balance, spacing, goals
+                estimated_radius = np.sum(weights * goal_radii[neighbor_indices], axis=1)
+                f_hat[start:stop] = candidate_p * estimated_radius[:, None]
+        if f_hat is not None:
+            return nearest, balance, spacing, f_hat
         return nearest, balance, spacing
     tree = cKDTree(observed)
     count = min(max(2, int(neighbors)), len(observed))
@@ -151,13 +151,13 @@ def _support_scores(
         nearest_ids_out[:] = indices[:, 0]
     vectors = observed[indices] - candidates[:, None, :]
     lengths = np.linalg.norm(vectors, axis=2, keepdims=True)
-    directions = np.divide(
+    unit_offsets = np.divide(
         vectors,
         lengths,
         out=np.zeros_like(vectors),
         where=lengths > EPS,
     )
-    balance = 1.0 - np.clip(np.linalg.norm(directions.mean(axis=1), axis=1), 0.0, 1.0)
+    balance = 1.0 - np.clip(np.linalg.norm(unit_offsets.mean(axis=1), axis=1), 0.0, 1.0)
 
     if len(observed) > 1:
         observed_spacing = tree.query(observed, k=2)[0][:, 1]

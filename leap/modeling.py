@@ -21,7 +21,7 @@ except ImportError:
 
 
 class ParetoSetModel(nn.Module):
-    """MLP mapping objective preferences to normalized decisions."""
+    """The MLP h_theta(p) maps a reference direction to a normalized decision."""
 
     def __init__(self, n_dim: int, n_obj: int, hidden_width: int):
         super().__init__()
@@ -64,7 +64,7 @@ def train_model(
     config: ExperimentConfig,
     training_seed: Optional[int] = None,
 ) -> tuple[ParetoSetModel, object, dict]:
-    """Fit preference-to-decision regression with deterministic validation."""
+    """Fit h_theta on initial direction and normalized decision pairs."""
     synchronize(config.device)
     started = time.perf_counter()
     device = torch.device(config.device)
@@ -77,12 +77,12 @@ def train_model(
     if np.any(ranges <= 0):
         raise ValueError("Every decision variable must have a positive range")
     normalized_x = np.clip((decisions - lower_bounds) / ranges, 0.0, 1.0)
-    x = torch.as_tensor(normalized_x, dtype=torch.float32, device=device)
-    preference = torch.as_tensor(preferences, dtype=torch.float32, device=device)
-    if not len(x):
+    archive_normalized_x = torch.as_tensor(normalized_x, dtype=torch.float32, device=device)
+    archive_p = torch.as_tensor(preferences, dtype=torch.float32, device=device)
+    if not len(archive_normalized_x):
         raise ValueError("At least one archive solution is required")
 
-    permutation = np.random.default_rng(seed).permutation(len(x))
+    permutation = np.random.default_rng(seed).permutation(len(archive_normalized_x))
     if len(permutation) == 1:
         train_indices = validation_indices = permutation
         split_strategy = "shared_single_sample"
@@ -99,13 +99,13 @@ def train_model(
     validation_index = torch.as_tensor(validation_indices, device=device)
     generator = torch.Generator().manual_seed(seed)
     loader = DataLoader(
-        PreferenceDataset(preference[train_index], x[train_index]),
+        PreferenceDataset(archive_p[train_index], archive_normalized_x[train_index]),
         batch_size=config.batch_size,
         shuffle=True,
         generator=generator,
     )
-    validation_x = x[validation_index]
-    validation_preferences = preference[validation_index]
+    validation_normalized_x = archive_normalized_x[validation_index]
+    validation_p = archive_p[validation_index]
 
     model = ParetoSetModel(
         decisions.shape[1], n_objectives, hidden_width=config.hidden_width
@@ -138,21 +138,21 @@ def train_model(
         if hasattr(optimizer, "train"):
             optimizer.train()
         squared_error, element_count = 0.0, 0
-        for batch_preferences, batch_x in loader:
-            prediction = model(batch_preferences)
-            loss = torch.mean((prediction - batch_x) ** 2)
+        for batch_p, batch_normalized_x in loader:
+            mlp_prediction = model(batch_p)
+            loss = torch.mean((mlp_prediction - batch_normalized_x) ** 2)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            squared_error += float(loss.detach().cpu()) * batch_x.numel()
-            element_count += batch_x.numel()
+            squared_error += float(loss.detach().cpu()) * batch_normalized_x.numel()
+            element_count += batch_normalized_x.numel()
 
         if hasattr(optimizer, "eval"):
             optimizer.eval()
         model.eval()
         with torch.no_grad():
             validation_loss = torch.mean(
-                (model(validation_preferences) - validation_x) ** 2
+                (model(validation_p) - validation_normalized_x) ** 2
             )
         train_loss = squared_error / element_count
         validation_value = float(validation_loss.detach().cpu())
@@ -181,7 +181,7 @@ def train_model(
     if config.fine_tune_epochs:
         fine_generator = torch.Generator().manual_seed(seed + 1)
         fine_loader = DataLoader(
-            PreferenceDataset(preference[train_index], x[train_index]),
+            PreferenceDataset(archive_p[train_index], archive_normalized_x[train_index]),
             batch_size=config.fine_tune_batch_size,
             shuffle=True,
             generator=fine_generator,
@@ -194,19 +194,19 @@ def train_model(
         for offset in range(1, config.fine_tune_epochs + 1):
             model.train()
             squared_error, element_count = 0.0, 0
-            for batch_preferences, batch_x in fine_loader:
-                prediction = model(batch_preferences)
-                loss = torch.mean((prediction - batch_x) ** 2)
+            for batch_p, batch_normalized_x in fine_loader:
+                mlp_prediction = model(batch_p)
+                loss = torch.mean((mlp_prediction - batch_normalized_x) ** 2)
                 fine_optimizer.zero_grad()
                 loss.backward()
                 fine_optimizer.step()
-                squared_error += float(loss.detach().cpu()) * batch_x.numel()
-                element_count += batch_x.numel()
+                squared_error += float(loss.detach().cpu()) * batch_normalized_x.numel()
+                element_count += batch_normalized_x.numel()
 
             model.eval()
             with torch.no_grad():
                 validation_value = float(
-                    torch.mean((model(validation_preferences) - validation_x) ** 2)
+                    torch.mean((model(validation_p) - validation_normalized_x) ** 2)
                     .detach()
                     .cpu()
                 )
@@ -279,7 +279,7 @@ def evaluate_model(
     refinement_neighborhood=None,
     query_workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Generate decisions and evaluate them with the true Python problem."""
+    """Generate x_new for each selected direction p, then evaluate f_new = F(x_new)."""
     if not len(preferences):
         return (
             np.empty((0, len(lower_bounds))),
@@ -294,22 +294,22 @@ def evaluate_model(
         )
     lower = torch.as_tensor(lower_bounds, dtype=torch.float64, device=device)
     upper = torch.as_tensor(upper_bounds, dtype=torch.float64, device=device)
-    decision_batches = []
+    mlp_batches = []
     with torch.no_grad():
         for start in range(0, len(preferences), batch_size):
-            target = torch.as_tensor(
+            batch_p = torch.as_tensor(
                 preferences[start : start + batch_size],
                 dtype=torch.float32,
                 device=device,
             )
-            decisions = torch.clamp(model(target) * (upper - lower) + lower, lower, upper)
-            decision_batches.append(decisions.cpu().numpy())
-    raw_decisions = np.vstack(decision_batches)
+            mlp_x = torch.clamp(model(batch_p) * (upper - lower) + lower, lower, upper)
+            mlp_batches.append(mlp_x.cpu().numpy())
+    mlp_decisions = np.vstack(mlp_batches)
     if refinement_enabled:
         if archive_decisions is None or archive_preferences is None:
-            raise ValueError("Local refinement requires the evaluated EA archive")
-        decisions, refinement = refine_model_decisions(
-            raw_decisions,
+            raise ValueError("Local refinement requires the current evaluated archive")
+        x_new, refinement = refine_model_decisions(
+            mlp_decisions,
             preferences,
             archive_decisions,
             archive_preferences,
@@ -324,7 +324,7 @@ def evaluate_model(
             query_workers,
         )
     else:
-        decisions = raw_decisions
+        x_new = mlp_decisions
         refinement = {
             "enabled": False,
             "strategy": "disabled",
@@ -333,13 +333,13 @@ def evaluate_model(
             "additional_true_evaluations": 0,
         }
 
-    objective_batches = []
+    f_new_batches = []
     with torch.no_grad():
-        for start in range(0, len(decisions), batch_size):
-            batch = torch.as_tensor(
-                decisions[start : start + batch_size],
+        for start in range(0, len(x_new), batch_size):
+            x_new_batch = torch.as_tensor(
+                x_new[start : start + batch_size],
                 dtype=torch.float64,
                 device=device,
             )
-            objective_batches.append(problem.evaluate(batch).detach().cpu().numpy())
-    return decisions, np.vstack(objective_batches), refinement
+            f_new_batches.append(problem.evaluate(x_new_batch).detach().cpu().numpy())
+    return x_new, np.vstack(f_new_batches), refinement

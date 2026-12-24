@@ -147,19 +147,19 @@ def standardize_base_result(
 def objectives_to_preferences(
     objectives: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Normalize minimization objectives and map every row to the simplex."""
-    values = as_2d(objectives)
-    ideal, nadir = values.min(axis=0), values.max(axis=0)
+    """Map each initial objective vector f to its archive direction p on the simplex."""
+    archive_f = as_2d(objectives)
+    ideal, nadir = archive_f.min(axis=0), archive_f.max(axis=0)
     scale = np.where(nadir - ideal > EPS, nadir - ideal, 1.0)
-    normalized = np.maximum((values - ideal) / scale, 0.0)
-    totals = normalized.sum(axis=1, keepdims=True)
-    preferences = np.divide(
-        normalized,
-        totals,
-        out=np.full_like(normalized, 1.0 / values.shape[1]),
-        where=totals > EPS,
+    normalized_f = np.maximum((archive_f - ideal) / scale, 0.0)
+    direction_sums = normalized_f.sum(axis=1, keepdims=True)
+    archive_p = np.divide(
+        normalized_f,
+        direction_sums,
+        out=np.full_like(normalized_f, 1.0 / archive_f.shape[1]),
+        where=direction_sums > EPS,
     )
-    return preferences, ideal, nadir
+    return archive_p, ideal, nadir
 
 
 def merge_and_classify_candidates(

@@ -1,4 +1,4 @@
-"""Reference-free local correction for Pareto-set model decisions."""
+"""MLP-guided local regression on the current nondominated archive."""
 
 from __future__ import annotations
 
@@ -18,20 +18,22 @@ def _weighted_local_affine(
     neighbor_indices: np.ndarray,
     ridge: float,
 ) -> np.ndarray:
-    local_preferences = archive_preferences[neighbor_indices]
-    local_decisions = normalized_archive_decisions[neighbor_indices]
-    deltas = local_preferences[:, :, :-1] - target_preferences[:, None, :-1]
-    distances = np.linalg.norm(
-        local_preferences - target_preferences[:, None, :], axis=2
+    """Fit x_hat at the requested p using pairs (archive_p, normalized_archive_x)."""
+    local_p = archive_preferences[neighbor_indices]
+    local_normalized_x = normalized_archive_decisions[neighbor_indices]
+    direction_offsets = local_p[:, :, :-1] - target_preferences[:, None, :-1]
+    direction_distances = np.linalg.norm(
+        local_p - target_preferences[:, None, :], axis=2
     )
-    weights = 1.0 / np.maximum(distances, EPS)
+    weights = 1.0 / np.maximum(direction_distances, EPS)
     weights /= np.maximum(weights.sum(axis=1, keepdims=True), EPS)
-    design = np.concatenate((np.ones((*deltas.shape[:2], 1)), deltas), axis=2)
+    design = np.concatenate((np.ones((*direction_offsets.shape[:2], 1)), direction_offsets), axis=2)
     gram = np.einsum("nki,nkj,nk->nij", design, design, weights)
-    rhs = np.einsum("nki,nkd,nk->nid", design, local_decisions, weights)
+    rhs = np.einsum("nki,nkd,nk->nid", design, local_normalized_x, weights)
     regularizer = np.eye(design.shape[2]) * ridge
     regularizer[0, 0] = EPS
     coefficients = np.linalg.solve(gram + regularizer[None, :, :], rhs)
+    # At p the direction offset is zero, so the fitted intercept gives x_hat.
     return np.clip(coefficients[:, 0, :], 0.0, 1.0)
 
 
@@ -50,36 +52,35 @@ def refine_model_decisions(
     neighborhood=None,
     query_workers: int = 1,
 ) -> tuple[np.ndarray, dict]:
-    """Correct model outputs with a local archive branch fit.
+    """Use the MLP prediction to select local samples for each direction p.
 
-    The MLP output identifies a decision-space branch among nearby archive
-    points. A weighted affine fit on that branch then maps the requested
-    preference to a decision. This uses only the evaluated EA archive and does
-    not consume an additional objective evaluation.
+    The current archive supplies both the directions and their paired decisions.
+    Regression yields x_hat in the unit box. Rescaling yields x_new for evaluation.
+    The public preference arguments retain their original names for callers.
     """
     started = time.perf_counter()
-    model_x = np.asarray(model_decisions, dtype=float)
-    targets = np.asarray(target_preferences, dtype=float)
+    mlp_decisions = np.asarray(model_decisions, dtype=float)
+    selected_p = np.asarray(target_preferences, dtype=float)
     archive_x = np.asarray(archive_decisions, dtype=float)
     archive_p = np.asarray(archive_preferences, dtype=float)
     lower = np.asarray(lower_bounds, dtype=float)
     upper = np.asarray(upper_bounds, dtype=float)
 
-    if model_x.ndim != 2 or archive_x.ndim != 2:
+    if mlp_decisions.ndim != 2 or archive_x.ndim != 2:
         raise ValueError("Model and archive decisions must be two-dimensional")
-    if targets.ndim != 2 or archive_p.ndim != 2:
-        raise ValueError("Target and archive preferences must be two-dimensional")
-    if len(model_x) != len(targets):
-        raise ValueError("Model decisions and target preferences must have equal rows")
+    if selected_p.ndim != 2 or archive_p.ndim != 2:
+        raise ValueError("Selected and archive directions must be two-dimensional")
+    if len(mlp_decisions) != len(selected_p):
+        raise ValueError("Model decisions and selected directions must have equal rows")
     if len(archive_x) != len(archive_p):
-        raise ValueError("Archive decisions and preferences must have equal rows")
-    if model_x.shape[1] != archive_x.shape[1]:
+        raise ValueError("Archive decisions and directions must have equal rows")
+    if mlp_decisions.shape[1] != archive_x.shape[1]:
         raise ValueError("Model and archive decision dimensions do not match")
-    if targets.shape[1] != archive_p.shape[1]:
-        raise ValueError("Target and archive preference dimensions do not match")
+    if selected_p.shape[1] != archive_p.shape[1]:
+        raise ValueError("Selected and archive direction dimensions do not match")
     if candidate_neighbors < 2:
         raise ValueError("candidate_neighbors must be at least 2")
-    if branch_neighbors < targets.shape[1]:
+    if branch_neighbors < selected_p.shape[1]:
         raise ValueError("branch_neighbors must be at least the objective count")
     if branch_neighbors > candidate_neighbors:
         raise ValueError("branch_neighbors cannot exceed candidate_neighbors")
@@ -87,7 +88,7 @@ def refine_model_decisions(
         raise ValueError("ridge must be positive")
     if maximum_branches < 1:
         raise ValueError("maximum_branches must be positive")
-    if branch_ranks is not None and len(branch_ranks) != len(model_x):
+    if branch_ranks is not None and len(branch_ranks) != len(mlp_decisions):
         raise ValueError("branch_ranks must match the number of model candidates")
     ranges = upper - lower
     if np.any(ranges <= 0):
@@ -100,7 +101,7 @@ def refine_model_decisions(
         "branch_neighbors": 0,
         "ridge": float(ridge),
         "refined_candidates": 0,
-        "fallback_candidates": int(len(model_x)),
+        "fallback_candidates": int(len(mlp_decisions)),
         "median_normalized_correction": 0.0,
         "p90_normalized_correction": 0.0,
         "seconds": 0.0,
@@ -108,38 +109,38 @@ def refine_model_decisions(
         "additional_true_evaluations": 0,
         "maximum_branches": int(maximum_branches),
     }
-    if not len(model_x) or len(archive_x) < targets.shape[1]:
+    if not len(mlp_decisions) or len(archive_x) < selected_p.shape[1]:
         diagnostics["seconds"] = time.perf_counter() - started
-        return model_x.copy(), diagnostics
+        return mlp_decisions.copy(), diagnostics
 
-    normalized_model = np.clip((model_x - lower) / ranges, 0.0, 1.0)
-    normalized_archive = (neighborhood["normalized_decisions"] if neighborhood is not None
+    normalized_mlp_x = np.clip((mlp_decisions - lower) / ranges, 0.0, 1.0)
+    normalized_archive_x = (neighborhood["normalized_decisions"] if neighborhood is not None
                           else np.clip((archive_x - lower) / ranges, 0.0, 1.0))
     candidate_count = min(int(candidate_neighbors), len(archive_x))
     branch_count = min(int(branch_neighbors), candidate_count)
-    if branch_count < targets.shape[1]:
+    if branch_count < selected_p.shape[1]:
         diagnostics["seconds"] = time.perf_counter() - started
-        return model_x.copy(), diagnostics
+        return mlp_decisions.copy(), diagnostics
 
     tree = neighborhood["tree"] if neighborhood is not None else cKDTree(archive_p)
-    _, candidate_indices = tree.query(targets, k=candidate_count, workers=query_workers if len(targets)>=2048 else 1)
+    _, candidate_indices = tree.query(selected_p, k=candidate_count, workers=query_workers if len(selected_p)>=2048 else 1)
     candidate_indices = np.asarray(candidate_indices, dtype=int)
     if candidate_indices.ndim == 1:
         candidate_indices = candidate_indices[:, None]
 
-    candidate_x = normalized_archive[candidate_indices]
-    model_distance = np.sum(
-        np.square(candidate_x - normalized_model[:, None, :]), axis=2
+    normalized_neighbor_x = normalized_archive_x[candidate_indices]
+    mlp_distance = np.sum(
+        np.square(normalized_neighbor_x - normalized_mlp_x[:, None, :]), axis=2
     )
-    anchor_position = np.argmin(model_distance, axis=1)
+    anchor_position = np.argmin(mlp_distance, axis=1)
     if branch_ranks is not None and maximum_branches > 1:
         requested = np.asarray(branch_ranks, dtype=int) % int(maximum_branches)
-        diverse_positions = np.empty((len(model_x), maximum_branches), dtype=int)
+        diverse_positions = np.empty((len(mlp_decisions), maximum_branches), dtype=int)
         diverse_positions[:, 0] = anchor_position
         min_distance = np.sum(
             np.square(
-                candidate_x
-                - candidate_x[np.arange(len(model_x)), anchor_position][:, None, :]
+                normalized_neighbor_x
+                - normalized_neighbor_x[np.arange(len(mlp_decisions)), anchor_position][:, None, :]
             ),
             axis=2,
         )
@@ -148,32 +149,32 @@ def refine_model_decisions(
             diverse_positions[:, branch] = next_position
             next_distance = np.sum(
                 np.square(
-                    candidate_x
-                    - candidate_x[np.arange(len(model_x)), next_position][:, None, :]
+                    normalized_neighbor_x
+                    - normalized_neighbor_x[np.arange(len(mlp_decisions)), next_position][:, None, :]
                 ),
                 axis=2,
             )
             min_distance = np.minimum(min_distance, next_distance)
-        anchor_position = diverse_positions[np.arange(len(model_x)), requested]
-    anchors = candidate_x[np.arange(len(model_x)), anchor_position]
-    branch_distance = np.sum(
-        np.square(candidate_x - anchors[:, None, :]), axis=2
+        anchor_position = diverse_positions[np.arange(len(mlp_decisions)), requested]
+    anchors = normalized_neighbor_x[np.arange(len(mlp_decisions)), anchor_position]
+    anchor_distance = np.sum(
+        np.square(normalized_neighbor_x - anchors[:, None, :]), axis=2
     )
     branch_positions = np.argpartition(
-        branch_distance, kth=branch_count - 1, axis=1
+        anchor_distance, kth=branch_count - 1, axis=1
     )[:, :branch_count]
-    branch_indices = np.take_along_axis(
+    neighbor_indices = np.take_along_axis(
         candidate_indices, branch_positions, axis=1
     )
 
-    normalized_refined = _weighted_local_affine(
-        targets, archive_p, normalized_archive, branch_indices, ridge
+    x_hat = _weighted_local_affine(
+        selected_p, archive_p, normalized_archive_x, neighbor_indices, ridge
     )
-    finite = np.isfinite(normalized_refined).all(axis=1)
-    normalized_refined[~finite] = normalized_model[~finite]
-    refined = normalized_refined * ranges + lower
+    finite = np.isfinite(x_hat).all(axis=1)
+    x_hat[~finite] = normalized_mlp_x[~finite]
+    x_new = x_hat * ranges + lower
 
-    corrections = np.linalg.norm(normalized_refined - normalized_model, axis=1)
+    corrections = np.linalg.norm(x_hat - normalized_mlp_x, axis=1)
     diagnostics.update(
         {
             "candidate_neighbors": int(candidate_count),
@@ -190,4 +191,4 @@ def refine_model_decisions(
             "seconds": float(time.perf_counter() - started),
         }
     )
-    return refined, diagnostics
+    return x_new, diagnostics

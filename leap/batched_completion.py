@@ -124,26 +124,30 @@ def diverse_batch(
     count: int,
     shortlist_factor: int = 8,
 ) -> np.ndarray:
-    """Greedy pending-batch dispersion; does not update actual archive coverage."""
+    """Spread fixed objective targets within one batch.
+
+    The initial residual is d_t(p). The temporary priority D(p) accounts for
+    distances to already selected targets, without changing archive coverage.
+    """
     eligible = np.flatnonzero(available)
     count = min(int(count), len(eligible))
     if count <= 0:
         return np.empty(0, dtype=int)
-    score = np.square(residual[eligible]) * reliability[eligible]
+    ranking_score = np.square(residual[eligible]) * reliability[eligible]
     limit = min(len(eligible), max(count, count * int(shortlist_factor)))
     if len(eligible) > limit:
         # Stable index tie-breaking makes replay reproducible.
-        order = np.lexsort((eligible, -score))[:limit]
+        order = np.lexsort((eligible, -ranking_score))[:limit]
         eligible = eligible[order]
-    pending = residual[eligible].copy()
+    priority = residual[eligible].copy()
     weight = reliability[eligible]
     active = np.ones(len(eligible), dtype=bool)
     selected = np.empty(count, dtype=int)
     for i in range(count):
-        position = int(np.argmax(np.where(active, np.square(pending) * weight, -np.inf)))
+        position = int(np.argmax(np.where(active, np.square(priority) * weight, -np.inf)))
         selected[i] = eligible[position]
-        distance = np.linalg.norm(goals[eligible] - goals[selected[i]], axis=1)
-        pending = np.minimum(pending, distance)
+        target_distance = np.linalg.norm(goals[eligible] - goals[selected[i]], axis=1)
+        priority = np.minimum(priority, target_distance)
         # Prevent ties at zero residual from selecting a row twice.
         active[position] = False
     return selected
